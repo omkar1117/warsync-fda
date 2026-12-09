@@ -32,26 +32,68 @@ $ python scripts/demo_live.py
   WL-2026-0224 v1 c0 (0.445) — Stonebrook Biologics, Inc.
 ```
 
+## What it looks like in a client
+
+The screenshots below are from a separate dashboard over the real FDA
+warning-letter listing. **The dashboard is not part of this repository**:
+this repo ships the server, and the dashboard shows the kind of interface an
+agent or analyst would build over it. Every letter shown is real, public FDA
+correspondence. None of it comes from the synthetic sample corpus.
+
+**Overview.** Shows when the corpus was last synced, takes free-text questions,
+filters by date range and issuing office, and places each letter as a square on
+its issue date, coloured by violation type.
+
+![Dashboard overview: sync date, question box, date and office filters, and a dot timeline of letters by issue date coloured by violation type](docs/images/dashboard-overview.png)
+
+**Letter list.** The letters in the current range, newest first, with company,
+issue date, issuing office, country and subject. A second letter to the same firm
+is flagged *Repeat*.
+
+![Table of warning letters with company, issue date, issuing office, country and subject](docs/images/dashboard-letters.png)
+
+**Digest.** Each letter summarised in its own words: what FDA found, and what
+the recipient must do next. Letters issued together under the same subject are
+grouped into one entry.
+
+![Digest of recent warning letters, one expanded to show the finding and the required response](docs/images/dashboard-digest.png)
+
 ## Scope — what this repository is and is not
 
 **Included:** the versioned store, the change-detection and ingestion logic, the
-MCP server, and a synthetic corpus that makes all of it runnable offline.
+MCP server, and a synthetic corpus that makes all of it runnable offline —
+without installing anything beyond the MCP SDK.
 
-**Not included:** the production corpus pipeline — the live FDA listing poller,
-letter HTML retrieval and OCR for scanned PDFs, the neural embedding model, the
-learned metadata extractor, and the evaluation harness and its results. Those
-are part of the research prototype and stay with the paper.
+Also included, behind the optional `eval` and `live` extras:
 
-That split is deliberate and the seams are explicit, not vestigial. The parts
-that are absent sit behind three protocols — `CorpusSource`, `Embedder` and
-`MetadataExtractor` — each with a working default here, so what is published is
-a complete, testable system rather than a sketch with holes in it. Point
-`CorpusSource.fetch()` at a real listing and nothing else changes.
+- **A real embedder.** `SentenceTransformerEmbedder` (all-MiniLM-L6-v2, 384-dim)
+  alongside the dependency-free `HashingEmbedder`, which stays because it is
+  deterministic across machines and keeps the test suite offline and fast.
+- **Real vector indexes.** FAISS `IndexFlatIP` (exact) and `IndexHNSWFlat`
+  (approximate) behind one interface, plus a pure-Python exact scan kept as the
+  oracle the other two are scored against.
+- **The live FDA poller.** Listing retrieval, letter-body extraction, citation
+  and metadata extraction, issuing-office canonicalization, and an on-disk cache,
+  with FDA's published 30-second crawl delay enforced in the client.
+- **The evaluation harness.** Ingestion efficiency, availability under load,
+  time to queryable, incremental-vs-rebuild equivalence, and retrieval quality
+  against a labelled query set.
+
+**Still not included:** OCR for scanned PDFs — letters distributed only as a
+scanned PDF are detected and skipped rather than ingested, because none appeared
+in the sampled corpus — and the learned metadata extractor, where the shipped
+`RegexMetadataExtractor` covers cited provisions and leaves recipient and office
+to the listing, which already publishes them.
+
+The seams are explicit, not vestigial. Everything swappable sits behind a
+protocol — `CorpusSource`, `Embedder`, `MetadataExtractor`, `ChunkIndex` — each
+with a working default, so what is published is a complete, testable system
+rather than a sketch with holes in it.
 
 ## Install and run
 
-Requires Python 3.10+. The only runtime dependency is the MCP SDK — everything
-else (chunking, embedding, the store, retrieval) is standard library, so the
+Requires Python 3.10+. The core runtime dependency is the MCP SDK — chunking,
+the placeholder embedder, the store and retrieval are standard library, so the
 tests and demos run with no model download and no network access.
 
 ```bash
@@ -61,10 +103,44 @@ pip install -e ".[dev]"        # or: pip install -r requirements-dev.txt
 
 python scripts/demo.py        # in-process walkthrough; prints every tool payload
 python scripts/demo_live.py   # spawns the server, subscribes, watches a change land
-pytest                        # 40 tests, including 4 over a real stdio connection
+pytest                        # includes 4 tests over a real stdio connection
 
 python -m warnsync_mcp --corpus data/sample_corpus --poll-interval 30
 ```
+
+The evaluation and the live poller need heavier dependencies, kept out of the
+core install so that neither the tests nor a plain server run depend on them:
+
+```bash
+pip install -e ".[dev,eval,live]"   # sentence-transformers, faiss-cpu, psutil, lxml
+python scripts/fix_openmp.py --apply   # macOS only; see below
+```
+
+**macOS: deduplicate OpenMP before running anything that uses both.** `torch`,
+`faiss-cpu` and `scikit-learn` each bundle their own `libomp.dylib`, and
+importing two of them into one process aborts with *"OMP: Error #15 …
+already initialized"* — which is exactly the combination the evaluation needs,
+since a neural embedder feeds a FAISS index. FAISS suggests
+`KMP_DUPLICATE_LIB_OK=TRUE`; **do not use it here.** Its own error text warns it
+"may cause crashes or silently produce incorrect results", and a silently wrong
+similarity score is indistinguishable from a real one.
+`scripts/fix_openmp.py` instead points every copy at one runtime, and
+`tests/test_index.py` verifies the result numerically against the exact
+pure-Python oracle rather than trusting it. Re-run it after any `pip install`
+that reinstalls those packages.
+
+### Fetching the real corpus
+
+```bash
+python scripts/fetch_corpus.py --listing-only     # 4 requests, no letter bodies
+python scripts/fetch_corpus.py --target 3000      # resumable; re-run to continue
+```
+
+One letter body is one HTTP request and FDA publishes `Crawl-delay: 30`, so a
+3000-letter corpus is roughly 25 hours of mostly waiting. The crawl is therefore
+a separate resumable script rather than something the harness does: it writes to
+`data/fda_cache/` one letter at a time, skips what is already on disk, and every
+experiment afterwards reads the cache. Interrupt and re-run it freely.
 
 To connect a client, see [examples/](examples/). Captured output from both
 demos is in [docs/sample-output.md](docs/sample-output.md), and
@@ -135,13 +211,20 @@ Answers to unchanged questions stay stable as the corpus grows
 Stated plainly, because the gap between them and a retrieval-quality claim is
 where this kind of result usually gets oversold:
 
-- **No retrieval quality.** The embedder is a hashed bag-of-words placeholder.
-  Recall@k and nDCG@k are not reported because they would be meaningless.
-- **No real corpus.** The letters are generated and uniform in ways real
-  enforcement letters are not.
-- **No live freshness lag.** Nothing polls a real listing. Detection delay is
-  excluded from "time to queryable" precisely because it is bounded by the poll
-  interval — a configuration constant, not a property of the system.
+- **No retrieval quality *in the table above*.** That run used the hashed
+  bag-of-words placeholder, so Recall@k and nDCG@k against it would have been
+  meaningless. Retrieval quality is now measured separately — see
+  [Retrieval quality](#retrieval-quality) — and the two must not be read as one
+  result: they use different embedders, and numbers from different embedders are
+  not comparable.
+- **No real corpus in this table.** The benchmark letters are generated and
+  uniform in ways real enforcement letters are not. The live FDA poller and the
+  crawled corpus exist (see [Fetching the real corpus](#fetching-the-real-corpus)),
+  but this table was not re-run against them.
+- **No live freshness lag.** The benchmark does not poll a real listing.
+  Detection delay is excluded from "time to queryable" because it is bounded by
+  the poll interval, which is a configuration constant, not a property of the
+  system.
 - **Ratios, not milliseconds.** The store is in-memory with a brute-force
   scan. Absolute latencies reflect that; only the comparisons are the result.
 
@@ -154,6 +237,66 @@ chunks embedded (728.4 vs 2.7, a
 
 Methodology, including why load is offered open-loop and why the update cadence
 is pinned, is documented in [experiments/README.md](experiments/README.md).
+
+## Retrieval quality
+
+Measured against a labelled query set of 28 questions
+([`experiments/labeled_queries.jsonl`](experiments/labeled_queries.jsonl)) over
+the crawled FDA corpus:
+
+```bash
+python experiments/retrieval_eval.py --corpus data/fda_cache --k 10 --compare-ann
+```
+
+Current result, from [`experiments/retrieval.json`](experiments/retrieval.json).
+The run used 97 crawled letters and a FAISS flat index. 22 of the 28 questions
+were scored; the other 6 had no relevant letter in that corpus.
+
+| Embedder | Recall@10 | nDCG@10 | MRR |
+|---|---|---|---|
+| `HashingEmbedder` (hashed bag-of-words, 256-dim) | 0.655 | 0.535 | 0.564 |
+| `SentenceTransformerEmbedder` (all-MiniLM-L6-v2, 384-dim) | **0.684** | **0.604** | **0.652** |
+
+97 letters is a small sample, and the crawl has continued since. Treat these as
+a snapshot and re-run before quoting them.
+
+**Relevance is derived, not hand-assigned.** A letter is relevant to a question
+if it cites the provision that question describes, and `extract_citations` pulls
+those provisions out of the letter text — so the labels are reproducible from the
+corpus by anyone, and there is no annotator-agreement statistic to report because
+there are no annotators.
+
+**The questions still test semantics.** No question contains its own provision
+number. Q01 asks about "an out-of-specification result closed without
+identifying a root cause", never "211.192", so a retriever cannot score by
+string-matching a citation. That is what makes the comparison meaningful: on a
+paraphrase pair like *"sterility assurance failure during aseptic filling"* and
+*"microbial contamination of a product purporting to be sterile"*, which share no
+content words, the hashed embedder scores cosine **0.000** and the neural
+embedder **0.479**.
+
+What this does not claim: provision-derived relevance is a proxy for human
+judgment, not a substitute. It admits no partial relevance, treats every letter
+citing a provision as equally relevant, and counts a letter that discusses a
+violation without citing the provision as irrelevant. Report these as
+"Recall@10 against provision-derived labels", with the derivation stated.
+
+Questions with no relevant letter in the corpus are excluded and counted rather
+than scored zero — scoring them would measure corpus coverage, not retrieval.
+
+### ANN recall is measured, not assumed
+
+`--compare-ann` reports what the approximation costs, because "we use an ANN
+index" is not a result on its own. The FAISS `IndexFlatIP` path is exhaustive and
+agrees with the pure-Python oracle exactly (recall@10 = 1.0000, max score
+difference 3.9e-08 — float32 rounding), which is why it, and not the approximate
+index, is the reference for the equivalence experiment. `IndexHNSWFlat` is scored
+against it. Two notes worth carrying into any write-up: HNSW recall on real
+clustered embeddings runs far above its recall on random Gaussian vectors, so a
+synthetic-vector benchmark understates it; and HNSW cannot delete, so superseded
+chunks become tombstones filtered at query time, with the carrying cost exposed
+as `tombstone_fraction`.
+
 
 ## How it works
 
@@ -221,12 +364,13 @@ engine = SyncEngine(store, MyListingSource(), embedder=my_embedder)
 handle = build_server(store, engine, poll_interval=300)
 ```
 
-The store is in-memory by design — it is a reference implementation, and the
-method surface is small enough that backing it with Postgres plus an ANN index
-is a contained change. The bundled `HashingEmbedder` is a deterministic hashed
-bag-of-words vectorizer with no model download, so the tests and demos run
-anywhere; replace it with a real embedding model before drawing conclusions
-about retrieval quality.
+The store keeps documents and the manifest in memory by design; it is a
+reference implementation. By default the store scans its own vectors. Pass
+`index=` to use a `ChunkIndex` from `index.py` instead: `BruteForceIndex` (the
+exact oracle), or `FaissFlatIndex` or `FaissHnswIndex` with the `eval` extra. Persisting the store (Postgres, for example) is a contained
+change because its method surface is small. The default `HashingEmbedder` needs
+no model download, so the tests and demos run anywhere. Use
+`SentenceTransformerEmbedder` (or your own) for any retrieval-quality claim.
 
 ## Sample corpus
 
@@ -251,14 +395,20 @@ and receive change notifications through `message_handler`.
 ```
 src/warnsync_mcp/
   models.py      immutable data types
-  embedding.py   tokenizing, chunking, the placeholder embedder
+  embedding.py   tokenizing, chunking, the hashed and neural embedders
+  index.py       vector indexes: exact oracle, FAISS flat, FAISS HNSW
   sources.py     CorpusSource / MetadataExtractor + fingerprinting
+  fda.py         the live FDA poller: listing, bodies, offices, disk cache
   store.py       versioned store: alias swap, tombstones, hybrid search
   ingest.py      change detection and incremental ingestion
   server.py      MCP tools, resources, commit-and-notify
-scripts/         two runnable demos
+scripts/         demos, the corpus crawler, the OpenMP fix
+experiments/     evaluation harness (run.py), freshness replay, notification
+                 timing, retrieval eval, labelled query set, results
 tests/           unit tests + stdio integration tests
-data/            synthetic corpus
+docs/            sample output, roadmap, results tables (LaTeX), screenshots
+data/            synthetic corpus; data/fda_cache/ holds the crawled real one
+                 (git-ignored; rebuild with scripts/fetch_corpus.py)
 ```
 
 ## License
